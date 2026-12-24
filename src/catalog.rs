@@ -29,6 +29,11 @@ pub fn is_game_or_anticheat(process: &str) -> bool {
             .any(|m| process.contains(m))
 }
 
+/// Riêng game đang chơi, không tính trình mở game và anti-cheat vì hai thứ đó có thể chạy sẵn.
+pub fn is_game(process: &str) -> bool {
+    ["deltaforce", "delta force", "delta_force"].iter().any(|m| process.contains(m)) && !process.contains("launcher")
+}
+
 pub fn classify(process: &str) -> (Advice, &'static str) {
     use Advice::*;
     match process {
@@ -76,6 +81,14 @@ mod tests {
         }
         for p in ["discord", "chrome", "interface-x"] {
             assert!(!is_game_or_anticheat(p), "{p}");
+        }
+    }
+
+    #[test]
+    fn launcher_and_anticheat_are_not_the_game() {
+        assert!(is_game("deltaforceclient-win64-shipping"));
+        for p in ["deltaforcelauncher", "delta force launcher", "sguard64", "ace-tray", "discord"] {
+            assert!(!is_game(p), "{p}");
         }
     }
 

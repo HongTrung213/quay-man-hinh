@@ -18,14 +18,26 @@ pub struct Settings {
     pub beep: bool,
     /// Phút mỗi file, 0 là không chia.
     pub split: u32,
+    /// Số giây của một clip khi bấm lưu đoạn vừa rồi.
+    pub clip: u32,
+    pub auto: Auto,
     pub keys: Hotkeys,
     /// Tên tiến trình -> người dùng muốn tắt hay giữ.
     pub close: BTreeMap<String, bool>,
 }
 
+/// Việc tự làm khi game mở lên; game thoát thì tự dừng.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Auto {
+    Off,
+    Record,
+    Replay,
+}
+
 pub const FPS: [u32; 2] = [60, 30];
 pub const BITRATES: [u32; 3] = [12, 20, 35];
 pub const SPLITS: [u32; 3] = [0, 15, 30];
+pub const CLIPS: [u32; 3] = [30, 60, 120];
 
 /// Bộ cài đặt có sẵn: (720p, fps, Mbps, HEVC).
 pub const PRESETS: [(bool, u32, u32, bool); 3] = [(true, 30, 12, false), (false, 60, 20, false), (false, 60, 35, true)];
@@ -34,6 +46,7 @@ impl Settings {
     pub fn new(folder: String) -> Self {
         Settings {
             folder, fps: 60, bitrate: 20, hevc: false, mic: false, half: false, screen: 0, cursor: true, beep: true, split: 0,
+            clip: 30, auto: Auto::Off,
             keys: Hotkeys::default(), close: BTreeMap::new(),
         }
     }
@@ -62,6 +75,14 @@ impl Settings {
                 "cursor" => s.cursor = on,
                 "beep" => s.beep = on,
                 "split" => s.split = value.parse().ok().filter(|v| SPLITS.contains(v)).unwrap_or(s.split),
+                "clip" => s.clip = value.parse().ok().filter(|v| CLIPS.contains(v)).unwrap_or(s.clip),
+                "auto" => {
+                    s.auto = match value {
+                        "record" => Auto::Record,
+                        "replay" => Auto::Replay,
+                        _ => Auto::Off,
+                    }
+                }
                 "screen" => s.screen = value.parse().unwrap_or(0),
                 _ => {
                     if let Some(app) = key.strip_prefix("close:") {
@@ -77,9 +98,10 @@ impl Settings {
 
     pub fn serialize(&self) -> String {
         let mut out = format!(
-            "folder={}\nfps={}\nbitrate={}\nhevc={}\nmic={}\nhalf={}\nscreen={}\ncursor={}\nbeep={}\nsplit={}\n",
+            "folder={}\nfps={}\nbitrate={}\nhevc={}\nmic={}\nhalf={}\nscreen={}\ncursor={}\nbeep={}\nsplit={}\nclip={}\nauto={}\n",
             self.folder, self.fps, self.bitrate, self.hevc as u8, self.mic as u8, self.half as u8, self.screen,
-            self.cursor as u8, self.beep as u8, self.split
+            self.cursor as u8, self.beep as u8, self.split, self.clip,
+            match self.auto { Auto::Off => "off", Auto::Record => "record", Auto::Replay => "replay" }
         );
         for c in Command::ALL {
             out += &match self.keys.get(c) {
@@ -113,6 +135,8 @@ mod tests {
         s.close.insert("lm studio".into(), false);
         s.split = 15;
         s.beep = false;
+        s.clip = 60;
+        s.auto = Auto::Replay;
         s.keys.0[4] = None;
         s.keys.0[1] = Some(crate::hotkeys::Hotkey { mods: 5, key: b'P' });
         assert_eq!(Settings::parse(&s.serialize(), "x".into()), s);

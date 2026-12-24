@@ -9,6 +9,8 @@ use windows::Win32::Media::MediaFoundation::*;
 /// Đủ cho bộ mã hóa giữ vài khung mà không ngốn VRAM (mỗi khung NV12 1080p khoảng 3 MB).
 const MAX_FRAMES_IN_FLIGHT: u32 = 8;
 pub const TICKS: i64 = 10_000_000;
+/// Clip chỉ cắt được ở khung khóa.
+pub const KEYFRAME_SECONDS: u32 = 2;
 
 #[derive(Clone)]
 pub struct Options {
@@ -63,7 +65,7 @@ fn audio_type(format: &GUID, bytes_per_second: u32, align: u32) -> Result<IMFMed
     }
 }
 
-fn attributes() -> Result<IMFAttributes> {
+pub fn attributes() -> Result<IMFAttributes> {
     let mut a = None;
     unsafe { MFCreateAttributes(&mut a, 8)? };
     a.ok_or_else(|| E_FAIL.into())
@@ -94,7 +96,7 @@ impl Encoder {
             tune.SetUINT32(&CODECAPI_AVEncCommonRateControlMode, eAVEncCommonRateControlMode_PeakConstrainedVBR.0 as u32)?;
             tune.SetUINT32(&CODECAPI_AVEncCommonMeanBitRate, o.bitrate * 1_000_000)?;
             tune.SetUINT32(&CODECAPI_AVEncCommonMaxBitRate, o.bitrate * 1_500_000)?;
-            tune.SetUINT32(&CODECAPI_AVEncMPVGOPSize, o.fps * 2)?;
+            tune.SetUINT32(&CODECAPI_AVEncMPVGOPSize, o.fps * KEYFRAME_SECONDS)?;
             tune.SetUINT32(&CODECAPI_AVEncMPVDefaultBPictureCount, 0)?;
             if writer.SetInputMediaType(video, &raw, &tune).is_err() {
                 writer.SetInputMediaType(video, &raw, None)?;

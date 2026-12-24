@@ -1,6 +1,7 @@
-//! `QuayManHinh.exe --test [thư mục] [giây] [full]`: quay thử bằng cài đặt hiện tại, đo tài nguyên, ghi
+//! `QuayManHinh.exe --test [thư mục] [giây] [full|replay]`: quay thử bằng cài đặt hiện tại, đo tài nguyên, ghi
 //! test-report.txt và ảnh giao diện vào thư mục đó. Không đóng app nào.
-//! Có `full` thì thử thêm tạm dừng 3 giây, chụp ảnh, đánh dấu, micro tắt/bật và chia file mỗi 8 giây.
+//! Có `full` thì thử thêm tạm dừng 3 giây, chụp ảnh, đánh dấu, micro tắt/bật, chia file mỗi 8 giây
+//! và cắt clip 10 giây. Có `replay` thì thử nhớ sẵn và lưu clip ở giây 5, 20, 22.
 
 use super::recorder::{self, Event, Recorder};
 use super::{apps, load_fonts, load_settings, make_job, system};
@@ -29,12 +30,13 @@ pub fn run(args: &[String]) -> i32 {
     _ = std::fs::create_dir_all(&settings.folder);
     let mut log = String::new();
     let full = args.get(2).is_some_and(|a| a == "full");
-    let ok = test(&mut log, settings.clone(), seconds, full);
+    let replay = args.get(2).is_some_and(|a| a == "replay");
+    let ok = test(&mut log, settings.clone(), seconds, full, replay);
     _ = std::fs::write(format!(r"{}\test-report.txt", settings.folder), log);
     !ok as i32
 }
 
-fn test(log: &mut String, settings: crate::settings::Settings, seconds: u64, full: bool) -> bool {
+fn test(log: &mut String, settings: crate::settings::Settings, seconds: u64, full: bool, replay: bool) -> bool {
     let gpu = system::gpu();
     let list = apps::scan();
     _ = writeln!(log, "GPU {} {} MB, man hinh {:?}, {} app, game {}", gpu.name, gpu.vram >> 20, gpu.screens, list.len(), apps::game_running());
@@ -47,7 +49,7 @@ fn test(log: &mut String, settings: crate::settings::Settings, seconds: u64, ful
     model.vram = (system::vram_used(), gpu.vram);
     model.screens = gpu.screens;
     if let Some(f) = load_fonts() {
-        for (i, page) in [Page::Record, Page::Clean, Page::Keys, Page::Settings].into_iter().enumerate() {
+        for (i, page) in [Page::Record, Page::Clips, Page::Clean, Page::Keys, Page::Settings].into_iter().enumerate() {
             model.page = page;
             _ = view::render(&model, &f, 1.0).0.save_png(format!(r"{}\giao-dien-{}.png", settings.folder, i + 1));
         }
@@ -69,6 +71,11 @@ fn test(log: &mut String, settings: crate::settings::Settings, seconds: u64, ful
     job.trace = true;
     if full {
         job.split = 8;
+        job.clip = 10;
+    }
+    if replay {
+        job.replay = true;
+        job.clip = 10;
     }
     _ = writeln!(log, "Quay {:?} {} fps {} Mbps hevc={} mic={}", job.options.size, settings.fps, settings.bitrate, settings.hevc, settings.mic);
     let (tx, rx) = channel();
@@ -76,13 +83,14 @@ fn test(log: &mut String, settings: crate::settings::Settings, seconds: u64, ful
     let mut running: Option<(Instant, f64)> = None;
     let mut peak = (0, 0);
     let mut trimmed = false;
-    let mut steps: Vec<(u64, &str)> = if full { vec![(2, "shot"), (3, "mute"), (4, "mark"), (5, "unmute"), (6, "pause"), (9, "resume"), (13, "mark")] } else { vec![] };
+    let mut steps: Vec<(u64, &str)> = if full { vec![(2, "shot"), (3, "mute"), (4, "mark"), (5, "unmute"), (6, "pause"), (9, "resume"), (13, "mark"), (15, "clip")] } else if replay { vec![(5, "clip"), (20, "clip"), (22, "clip")] } else { vec![] };
     let opened = Instant::now();
     loop {
         match rx.recv_timeout(Duration::from_millis(500)) {
             Ok(Event::Started) => {
                 running = Some((Instant::now(), cpu_seconds()));
             }
+            Ok(Event::Clip(r)) => _ = writeln!(log, "Clip {r:?}"),
             Ok(Event::Finished(Ok(r))) => {
                 _ = writeln!(log, "RAM cao nhat {} MB, rieng {} MB", mb(peak.0), mb(peak.1));
                 _ = writeln!(log, "OK {r:?}");
@@ -107,6 +115,7 @@ fn test(log: &mut String, settings: crate::settings::Settings, seconds: u64, ful
                             "shot" => c.shot.store(true, Relaxed),
                             "mute" => c.muted.store(true, Relaxed),
                             "unmute" => c.muted.store(false, Relaxed),
+                            "clip" => c.clip.store(true, Relaxed),
                             "mark" => c.mark.store(true, Relaxed),
                             "pause" => c.paused.store(true, Relaxed),
                             _ => c.paused.store(false, Relaxed),

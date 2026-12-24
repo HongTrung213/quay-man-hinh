@@ -2,7 +2,7 @@
 //! Game và anti-cheat bị loại theo tên trước khi mở bất kỳ handle nào.
 
 use super::system::vram_by_process;
-use crate::catalog::{classify, is_game_or_anticheat, Advice, AppGroup};
+use crate::catalog::{classify, is_game, is_game_or_anticheat, Advice, AppGroup};
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 use windows::core::{HSTRING, PWSTR};
@@ -46,6 +46,11 @@ fn processes() -> Vec<(u32, String)> {
 
 pub fn game_running() -> bool {
     processes().iter().any(|(_, n)| is_game_or_anticheat(n))
+}
+
+/// Đang chơi game hay không, chỉ nhìn tên tiến trình.
+pub fn playing() -> bool {
+    processes().iter().any(|(_, n)| is_game(n))
 }
 
 fn session(pid: u32) -> Option<u32> {

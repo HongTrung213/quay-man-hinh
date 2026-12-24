@@ -4,6 +4,7 @@
 mod catalog;
 mod cursor;
 mod hotkeys;
+mod replay;
 mod settings;
 mod timeline;
 mod view;

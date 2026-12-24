@@ -1,13 +1,16 @@
 //! Một lần quay: một thread duy nhất lấy hình, lấy tiếng và đưa cho bộ mã hóa.
 
 use super::audio::{Kind, Source};
-use super::encoder::{Encoder, Options, TICKS};
+use super::clip;
+use super::encoder::{Encoder, Options, KEYFRAME_SECONDS, TICKS};
 use super::screen::{desktop_snapshot, Device, Screen, Snapshot};
 use super::{apps, system};
+use crate::replay::{expired, pieces, Part, Piece};
 use crate::timeline::{mix, Timeline, RATE};
 use std::io::Write;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::mpsc::{channel, Sender};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -24,6 +27,8 @@ const MIN_FREE: u64 = 1 << 30;
 const PREPARE_SECONDS: u64 = 3;
 /// Đo trên máy thật, tiếng loopback tới sớm hơn hình 30-50 ms, một phần do cách đo. Lùi lại 20 ms.
 const AUDIO_DELAY: i64 = RATE * 20 / 1000;
+/// Khi nhớ sẵn, mỗi file tạm dài chừng này. Ngắn hơn thì phải mở bộ mã hóa thường xuyên hơn.
+const REPLAY_PART: u64 = 300;
 
 #[derive(Default, Clone, Debug)]
 pub struct Report {
@@ -35,6 +40,9 @@ pub struct Report {
     pub dropped: u64,
     pub seconds: f64,
     pub files: Vec<String>,
+    pub clips: Vec<String>,
+    /// Lý do clip cuối cùng bị lỗi, nếu có.
+    pub clip_error: Option<String>,
     pub disk_full: bool,
     /// Bộ nhớ sau từng bước mở: (bước, RAM, riêng), tính bằng MB. Chỉ ghi khi chạy thử.
     pub stages: Vec<(&'static str, u64, u64)>,
@@ -42,10 +50,18 @@ pub struct Report {
 
 pub enum Event {
     Started,
+    /// Đã lưu một clip trong lúc nhớ sẵn, hoặc lý do lỗi.
+    Clip(std::result::Result<String, String>),
     Finished(std::result::Result<Report, String>),
 }
 
 pub struct Job {
+    /// Nơi lưu ảnh và clip.
+    pub folder: String,
+    /// Nhớ sẵn: chỉ giữ các file tạm gần nhất, không lưu video.
+    pub replay: bool,
+    /// Giây mỗi clip.
+    pub clip: u64,
     pub path: String,
     pub screen: usize,
     pub mic: bool,
@@ -58,7 +74,7 @@ pub struct Job {
     pub trace: bool,
 }
 
-/// Lệnh từ giao diện. Các cờ `shot` và `mark` được thread quay đọc rồi tự xóa.
+/// Lệnh từ giao diện. Các cờ `shot`, `mark` và `clip` được thread quay đọc rồi tự xóa.
 #[derive(Default)]
 pub struct Control {
     stop: AtomicBool,
@@ -66,16 +82,20 @@ pub struct Control {
     pub muted: AtomicBool,
     pub shot: AtomicBool,
     pub mark: AtomicBool,
+    pub clip: AtomicBool,
     /// Mili giây đã quay, không tính lúc tạm dừng.
     pub time: AtomicU64,
 }
+
+type Notify = Arc<dyn Fn(Event) + Send + Sync>;
 
 pub struct Recorder {
     pub control: Arc<Control>,
 }
 
 impl Recorder {
-    pub fn start(job: Job, notify: impl Fn(Event) + Send + 'static) -> Self {
+    pub fn start(job: Job, notify: impl Fn(Event) + Send + Sync + 'static) -> Self {
+        let notify: Notify = Arc::new(notify);
         let control = Arc::new(Control::default());
         let shared = control.clone();
         std::thread::spawn(move || {
@@ -147,7 +167,6 @@ impl<T> Handoff<T> {
 }
 
 type Opening = JoinHandle<Result<Handoff<Encoder>>>;
-type Closing = JoinHandle<Result<()>>;
 
 fn open_later(device: &ID3D11Device, path: String, options: Options) -> Opening {
     let device = Handoff(device.clone());
@@ -158,12 +177,76 @@ fn open_later(device: &ID3D11Device, path: String, options: Options) -> Opening 
     })
 }
 
-fn finish_later(encoder: Encoder) -> Closing {
-    let encoder = Handoff(encoder);
-    std::thread::spawn(move || {
-        unsafe { _ = CoInitializeEx(None, COINIT_MULTITHREADED) };
-        encoder.into().finish()
-    })
+enum Task {
+    Finish(Handoff<Encoder>),
+    Clip(Vec<Piece>, ClipName),
+    Delete(String),
+}
+
+enum ClipName {
+    /// Đặt theo giờ lưu, trong thư mục này.
+    Now(String),
+    Path(String),
+}
+
+#[derive(Default)]
+struct Saved {
+    clips: Vec<String>,
+    clip_error: Option<String>,
+    failed: Option<windows::core::Error>,
+}
+
+/// Làm lần lượt trên một thread riêng: hoàn tất file, cắt clip, xóa file tạm. Nhờ đúng thứ tự,
+/// clip luôn được cắt khi file đã hoàn tất và trước khi file tạm bị xóa.
+struct Worker {
+    tasks: Sender<Task>,
+    thread: JoinHandle<Saved>,
+}
+
+impl Worker {
+    fn new(on_clip: impl Fn(std::result::Result<String, String>) + Send + 'static) -> Self {
+        let (tasks, queue) = channel();
+        let thread = std::thread::spawn(move || {
+            unsafe {
+                _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+                _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            }
+            let mut saved = Saved::default();
+            for task in queue {
+                match task {
+                    Task::Finish(encoder) => {
+                        if let Err(e) = encoder.into().finish() {
+                            saved.failed.get_or_insert(e);
+                        }
+                    }
+                    Task::Clip(pieces, name) => {
+                        let path = match name {
+                            ClipName::Now(folder) => new_path(&folder, "Clip", "mp4"),
+                            ClipName::Path(p) => p,
+                        };
+                        let result = clip::save(&pieces, &path).map(|_| path).map_err(|e| explain(&e));
+                        on_clip(result.clone());
+                        match result {
+                            Ok(p) => saved.clips.push(p),
+                            Err(e) => saved.clip_error = Some(e),
+                        }
+                    }
+                    Task::Delete(path) => _ = std::fs::remove_file(path),
+                }
+            }
+            saved
+        });
+        Worker { tasks, thread }
+    }
+
+    fn send(&self, task: Task) {
+        _ = self.tasks.send(task);
+    }
+
+    fn join(self) -> Saved {
+        drop(self.tasks);
+        self.thread.join().unwrap_or_else(|_| Saved { failed: Some(E_FAIL.into()), ..Default::default() })
+    }
 }
 
 /// Quay_x.mp4, Quay_x_phan2.mp4, ...
@@ -201,9 +284,17 @@ fn save_shot(s: Snapshot, native: (u32, u32), path: &str) -> std::result::Result
     out.save_png(path).map_err(|e| e.to_string())
 }
 
+/// Tên chưa có file nào dùng, theo giờ hiện tại.
+fn new_path(folder: &str, prefix: &str, extension: &str) -> String {
+    let base = format!(r"{}\{prefix}_{}", folder.trim_end_matches('\\'), system::timestamp());
+    (1..)
+        .map(|n| if n == 1 { format!("{base}.{extension}") } else { format!("{base}_{n}.{extension}") })
+        .find(|p| !Path::new(p).exists())
+        .unwrap()
+}
+
 pub fn shot_path(folder: &str) -> String {
-    let base = format!(r"{}\Anh_{}", folder.trim_end_matches('\\'), system::timestamp());
-    (1..).map(|n| if n == 1 { format!("{base}.png") } else { format!("{base}_{n}.png") }).find(|p| !Path::new(p).exists()).unwrap()
+    new_path(folder, "Anh", "png")
 }
 
 /// Chụp ảnh khi không quay: mở phần lấy hình trong chốc lát rồi đóng.
@@ -236,7 +327,7 @@ fn first_picture(screen: &mut Screen, stop: &AtomicBool) -> std::result::Result<
     Ok(())
 }
 
-fn run(job: &Job, control: &Control, notify: &impl Fn(Event)) -> std::result::Result<Report, String> {
+fn run(job: &Job, control: &Control, notify: &Notify) -> std::result::Result<Report, String> {
     let e = |e: windows::core::Error| explain(&e);
     let fps = job.options.fps as u64;
     let mut report = Report::default();
@@ -265,7 +356,6 @@ fn run(job: &Job, control: &Control, notify: &impl Fn(Event)) -> std::result::Re
             return Err("Windows không dùng được chip mã hóa NVENC. Hãy cập nhật driver NVIDIA.".into());
         }
     }
-    report.files.push(job.path.clone());
 
     let mut sources = vec![Source::new(Kind::Speakers), Source::new(Kind::Communications)];
     if job.mic {
@@ -284,11 +374,23 @@ fn run(job: &Job, control: &Control, notify: &impl Fn(Event)) -> std::result::Re
     let mut paused = Duration::ZERO;
     let mut next = 0u64;
     let mut base = 0u64; // nhịp đầu tiên của file hiện tại
-    let folder = Path::new(&job.path).parent().and_then(Path::to_str).unwrap_or(".").to_string();
     let mut audio_total = 0i64;
     let mut opening: Option<Opening> = None;
-    let mut closing: Vec<Closing> = vec![];
-    let split = job.split * fps;
+    let worker = Worker::new({
+        let (notify, replay) = (notify.clone(), job.replay);
+        move |r| {
+            if replay {
+                notify(Event::Clip(r));
+            }
+        }
+    });
+    let ticks = |frame: u64| frame as i64 * TICKS / fps as i64;
+    let clip_length = job.clip as i64 * TICKS;
+    let mut parts: Vec<Part> = vec![]; // các file đã đóng
+    let mut number = 1;
+    let mut wanted = false; // nhớ sẵn: đang chờ đóng file để lưu clip
+    let mut moments: Vec<i64> = vec![]; // quay thường: các clip sẽ cắt khi dừng
+    let split = if job.replay { REPLAY_PART } else { job.split } * fps;
     let mut split_at = split;
     let outcome = loop {
         if control.paused.load(Relaxed) && !control.stop.load(Relaxed) {
@@ -307,10 +409,18 @@ fn run(job: &Job, control: &Control, notify: &impl Fn(Event)) -> std::result::Re
             report.dropped += current - next;
             next = current + 1;
 
+            if control.clip.swap(false, Relaxed) {
+                if job.replay {
+                    wanted = true;
+                    split_at = split_at.min(current); // đóng file ngay để đọc được
+                } else {
+                    moments.push(ticks(current));
+                    add_mark(&part_path(&job.path, number), (current - base) / fps);
+                }
+            }
             if split > 0 {
-                let part = report.files.len() + 1;
                 if opening.is_none() && current + PREPARE_SECONDS * fps >= split_at {
-                    opening = Some(open_later(&device, part_path(&job.path, part), job.options.clone()));
+                    opening = Some(open_later(&device, part_path(&job.path, number + 1), job.options.clone()));
                 }
                 if current >= split_at && opening.as_ref().is_some_and(|o| o.is_finished()) {
                     split_at = current + split;
@@ -318,9 +428,19 @@ fn run(job: &Job, control: &Control, notify: &impl Fn(Event)) -> std::result::Re
                     if let Ok(Ok(new)) = opening.take().unwrap().join() {
                         let mut new = new.into();
                         new.audio_frames = audio_total + AUDIO_DELAY - (current as i64 * RATE / fps as i64);
-                        closing.push(finish_later(std::mem::replace(&mut encoder, new)));
-                        report.files.push(part_path(&job.path, part));
+                        worker.send(Task::Finish(Handoff(std::mem::replace(&mut encoder, new))));
+                        parts.push(Part { path: part_path(&job.path, number), start: ticks(base), end: ticks(current) });
+                        number += 1;
                         base = current;
+                        if std::mem::take(&mut wanted) {
+                            worker.send(Task::Clip(pieces(&parts, ticks(current), clip_length), ClipName::Now(job.folder.clone())));
+                        }
+                        if job.replay {
+                            let keep = clip_length + KEYFRAME_SECONDS as i64 * TICKS;
+                            expired(&mut parts, ticks(current), keep).into_iter().for_each(|p| worker.send(Task::Delete(p.path)));
+                        }
+                    } else if std::mem::take(&mut wanted) {
+                        notify(Event::Clip(Err("Không mở được file mới.".into())));
                     }
                 }
             }
@@ -344,11 +464,11 @@ fn run(job: &Job, control: &Control, notify: &impl Fn(Event)) -> std::result::Re
 
             control.time.store(current * 1000 / fps, Relaxed);
             if control.mark.swap(false, Relaxed) {
-                add_mark(report.files.last().unwrap(), (current - base) / fps);
+                add_mark(&part_path(&job.path, number), (current - base) / fps);
             }
             if control.shot.swap(false, Relaxed) {
                 if let Ok(shot) = screen.snapshot() {
-                    let path = shot_path(&folder);
+                    let path = shot_path(&job.folder);
                     let native = job.native;
                     std::thread::spawn(move || {
                         unsafe { _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
@@ -356,7 +476,7 @@ fn run(job: &Job, control: &Control, notify: &impl Fn(Event)) -> std::result::Re
                     });
                 }
             }
-            if current % (fps * 10) == 0 && system::free_space(&folder).is_some_and(|f| f < MIN_FREE) {
+            if current % (fps * 10) == 0 && system::free_space(&job.folder).is_some_and(|f| f < MIN_FREE) {
                 report.disk_full = true;
                 control.stop.store(true, Relaxed);
             }
@@ -372,15 +492,27 @@ fn run(job: &Job, control: &Control, notify: &impl Fn(Event)) -> std::result::Re
     report.seconds = (clock.elapsed() - paused).as_secs_f64();
     trace(&mut report, "truoc khi dung");
     // Dù lỗi giữa chừng vẫn hoàn tất mọi file, để giữ phần đã quay.
-    let mut finished = encoder.finish();
-    for c in closing {
-        finished = finished.and(c.join().unwrap_or_else(|_| Err(E_FAIL.into())));
+    worker.send(Task::Finish(Handoff(encoder)));
+    parts.push(Part { path: part_path(&job.path, number), start: ticks(base), end: ticks(next) });
+    if job.replay {
+        if wanted {
+            worker.send(Task::Clip(pieces(&parts, ticks(next), clip_length), ClipName::Now(job.folder.clone())));
+        }
+        parts.iter().for_each(|p| worker.send(Task::Delete(p.path.clone())));
+    } else {
+        for (i, &end) in moments.iter().enumerate() {
+            let name = format!("{}_clip{}.mp4", job.path.trim_end_matches(".mp4"), i + 1);
+            worker.send(Task::Clip(pieces(&parts, end, clip_length), ClipName::Path(name)));
+        }
+        report.files = parts.into_iter().map(|p| p.path).collect();
     }
+    let saved = worker.join();
+    (report.clips, report.clip_error) = (saved.clips, saved.clip_error);
     if let Some(o) = opening {
         _ = o.join(); // file mở sẵn nhưng chưa dùng tới
-        _ = std::fs::remove_file(part_path(&job.path, report.files.len() + 1));
+        _ = std::fs::remove_file(part_path(&job.path, number + 1));
     }
-    outcome.and(finished).map_err(e)?;
+    outcome.and(saved.failed.map_or(Ok(()), Err)).map_err(e)?;
     Ok(report)
 }
 

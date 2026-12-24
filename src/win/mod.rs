@@ -2,6 +2,7 @@
 
 mod apps;
 mod audio;
+mod clip;
 mod encoder;
 mod pointer;
 mod recorder;
@@ -11,7 +12,7 @@ mod system;
 
 use crate::catalog::{Advice, AppGroup};
 use crate::hotkeys::{is_modifier, Command, Hotkey, Hotkeys, ALT, CTRL, SHIFT};
-use crate::settings::{output_size, Settings};
+use crate::settings::{output_size, Auto, Settings};
 use crate::view::{self, Action, Fonts, Model, Page, Recording, Rect};
 use ab_glyph::FontArc;
 use recorder::{Event, Job, Recorder, Report};
@@ -44,6 +45,10 @@ const MENU_RECORD: usize = 2;
 const MENU_EXIT: usize = 3;
 const MIN_FREE: u64 = 2 << 30;
 const MAX_RESTARTS: u32 = 5;
+/// Giây giữa hai lần xem game đã mở hay thoát chưa.
+const GAME_CHECK: u32 = 3;
+/// Thư mục con chứa file tạm khi nhớ sẵn.
+const REPLAY_FOLDER: &str = "NhoSan_tam";
 
 /// Việc chạy ở thread khác báo về thread giao diện.
 enum Work {
@@ -75,10 +80,22 @@ struct App {
     restarts: u32,
     stopping: bool,
     exit_after: bool,
+    /// Đang nhớ sẵn mà bấm quay: dừng xong thì quay video ngay.
+    record_next: bool,
+    game: GameWatch,
     path: String,
     icons: (HICON, HICON),
     tx: Sender<Work>,
     rx: Receiver<Work>,
+}
+
+/// Theo dõi game mở và thoát để tự bật, tự dừng.
+#[derive(Default)]
+struct GameWatch {
+    ticks: u32,
+    playing: bool,
+    /// Lần chạy hiện tại do app tự bật, nên cũng tự dừng.
+    started: bool,
 }
 
 thread_local! {
@@ -171,7 +188,7 @@ unsafe fn run() -> windows::core::Result<()> {
     }
     let app = App {
         hwnd, model, fonts, scale: 1.0, hits: vec![], closed: vec![], recorder: None, trimmed: false, restarts: 0,
-        stopping: false, exit_after: false, path: String::new(), icons, tx, rx,
+        stopping: false, exit_after: false, record_next: false, game: GameWatch::default(), path: String::new(), icons, tx, rx,
     };
     APP.with(|a| *a.borrow_mut() = Some(app));
     fit_window(hwnd, GetDpiForWindow(hwnd), None);
@@ -250,7 +267,7 @@ impl App {
     }
 
     fn tray(&self, what: NOTIFY_ICON_MESSAGE) {
-        let recording = matches!(self.model.recording, Recording::Running(_) | Recording::Paused(_));
+        let recording = matches!(self.model.recording, Recording::Running(_) | Recording::Paused(_)) && !self.model.replay;
         let mut d = NOTIFYICONDATAW {
             cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
             hWnd: self.hwnd,
@@ -260,7 +277,7 @@ impl App {
             hIcon: if recording { self.icons.1 } else { self.icons.0 },
             ..Default::default()
         };
-        let tip = if recording { "Đang quay màn hình" } else { "Quay màn hình" };
+        let tip = if self.model.replay && self.model.recording != Recording::Idle { "Đang nhớ sẵn" } else if recording { "Đang quay màn hình" } else { "Quay màn hình" };
         for (to, from) in d.szTip.iter_mut().zip(tip.encode_utf16()) {
             *to = from;
         }
@@ -362,7 +379,7 @@ impl App {
         let control = self.recorder.as_ref().map(|r| r.control.clone());
         match (c, control.filter(|_| time.is_some())) {
             (Command::Record, _) => self.toggle_recording(),
-            (Command::Pause, Some(control)) => {
+            (Command::Pause, Some(control)) if !self.model.replay => {
                 let t = time.unwrap_or(0);
                 if matches!(self.model.recording, Recording::Paused(_)) {
                     if self.model.settings.beep {
@@ -403,7 +420,16 @@ impl App {
                     self.note("Micro đang bật", false);
                 }
             }
-            (Command::Mark, Some(control)) => {
+            (Command::Clip, Some(control)) => {
+                control.clip.store(true, Relaxed);
+                self.beep(&[(1000, 40)]);
+                if self.model.replay {
+                    self.note("Đang lưu clip…", false);
+                } else {
+                    self.note("Đã ghi nhận, clip sẽ có khi bạn dừng quay", false);
+                }
+            }
+            (Command::Mark, Some(control)) if !self.model.replay => {
                 control.mark.store(true, Relaxed);
                 self.beep(&[(1000, 40)]);
                 self.note(format!("Đã đánh dấu ở giây thứ {}", time.unwrap_or(0)), false);
@@ -485,25 +511,66 @@ impl App {
 
     fn toggle_recording(&mut self) {
         match self.model.recording {
-            Recording::Idle => {
-                self.restarts = 0;
-                self.model.muted = false;
-                // Xác nhận bằng tiếng vì trong game không thấy cửa sổ. Phát xong rồi mới thu tiếng.
-                if self.model.settings.beep {
-                    unsafe { _ = Beep(880, 80) };
-                }
-                self.start_recording();
-            }
-            Recording::Opening | Recording::Running(_) | Recording::Paused(_) => {
-                self.stopping = true;
-                self.model.recording = Recording::Finishing;
-                if let Some(r) = &self.recorder {
-                    r.stop();
-                }
-            }
+            Recording::Idle => self.begin(false),
             Recording::Finishing => {}
+            _ => {
+                self.record_next = self.model.replay;
+                self.stop();
+            }
+        }
+    }
+
+    fn toggle_replay(&mut self) {
+        if self.model.recording == Recording::Idle {
+            self.begin(true);
+        } else if self.model.replay {
+            self.stop();
+        }
+    }
+
+    fn begin(&mut self, replay: bool) {
+        self.model.replay = replay;
+        self.game.started = false;
+        self.restarts = 0;
+        self.model.muted = false;
+        // Xác nhận bằng tiếng vì trong game không thấy cửa sổ. Phát xong rồi mới thu tiếng.
+        if self.model.settings.beep {
+            unsafe { _ = Beep(880, 80) };
+        }
+        self.start_recording();
+        self.redraw();
+    }
+
+    fn stop(&mut self) {
+        if matches!(self.model.recording, Recording::Idle | Recording::Finishing) {
+            return;
+        }
+        self.stopping = true;
+        self.model.recording = Recording::Finishing;
+        if let Some(r) = &self.recorder {
+            r.stop();
         }
         self.redraw();
+    }
+
+    fn watch_game(&mut self) {
+        let auto = self.model.settings.auto;
+        self.game.ticks += 1;
+        if (auto == Auto::Off && !self.game.started) || self.game.ticks % GAME_CHECK != 0 {
+            return;
+        }
+        let playing = apps::playing();
+        if playing == self.game.playing {
+            return;
+        }
+        self.game.playing = playing;
+        if playing && auto != Auto::Off && self.model.recording == Recording::Idle {
+            self.begin(auto == Auto::Replay);
+            self.game.started = true;
+        } else if !playing && self.game.started {
+            self.game.started = false;
+            self.stop();
+        }
     }
 
     fn fail(&mut self, message: String) {
@@ -525,7 +592,18 @@ impl App {
         if system::free_space(&s.folder).is_some_and(|f| f < MIN_FREE) {
             return self.fail("Ổ lưu video còn dưới 2 GB. Hãy đổi thư mục.".into());
         }
-        let job = make_job(s, self.model.native(), format!(r"{}\Quay_{}.mp4", s.folder.trim_end_matches('\\'), system::timestamp()));
+        let folder = s.folder.trim_end_matches('\\');
+        let path = if self.model.replay {
+            let temp = format!(r"{folder}\{REPLAY_FOLDER}");
+            if let Err(e) = clear_replay(folder).and_then(|_| std::fs::create_dir_all(&temp)) {
+                return self.fail(format!("Không tạo được thư mục tạm: {e}"));
+            }
+            temp + r"\doan.mp4"
+        } else {
+            format!(r"{folder}\Quay_{}.mp4", system::timestamp())
+        };
+        let mut job = make_job(s, self.model.native(), path);
+        job.replay = self.model.replay;
         self.path = job.path.clone();
         self.stopping = false;
         self.model.recording = Recording::Opening;
@@ -551,7 +629,20 @@ impl App {
                 self.tray(NIM_MODIFY);
                 apps::trim_pid(std::process::id());
             }
+            Event::Clip(result) => match result {
+                Ok(path) => {
+                    self.note(format!("Đã lưu {}", path.rsplit('\\').next().unwrap_or_default()), false);
+                    self.beep(&[(660, 60), (880, 80)]);
+                }
+                Err(why) => {
+                    self.note(format!("Không lưu được clip: {why}"), true);
+                    play(&[(330, 180), (330, 180)]);
+                }
+            },
             Event::Finished(result) => {
+                if self.model.replay {
+                    _ = clear_replay(&self.model.settings.folder);
+                }
                 let ran = self.recorder.take().map_or(0, |r| r.control.time.load(Relaxed) / 1000);
                 match result {
                     Err(_) if !self.stopping && ran > 3 && self.restarts < MAX_RESTARTS => {
@@ -561,7 +652,12 @@ impl App {
                     }
                     Err(_) if self.stopping && ran == 0 => self.model.recording = Recording::Idle,
                     Err(e) => self.fail(e),
+                    Ok(report) if self.model.replay => self.replay_finished(&report),
                     Ok(report) => self.finished(&report),
+                }
+                if std::mem::take(&mut self.record_next) && !self.exit_after && self.model.recording == Recording::Idle {
+                    self.begin(false);
+                    return After::Nothing;
                 }
                 self.tray(NIM_MODIFY);
                 if self.exit_after {
@@ -579,6 +675,20 @@ impl App {
         After::Nothing
     }
 
+    fn replay_finished(&mut self, r: &Report) {
+        self.model.recording = Recording::Idle;
+        let clips = match r.clips.len() {
+            0 => String::new(),
+            n => format!(", đã lưu {n} clip"),
+        };
+        if r.disk_full {
+            self.note(format!("Đã tự tắt nhớ sẵn vì ổ đĩa còn dưới 1 GB{clips}."), true);
+        } else {
+            self.note(format!("Đã tắt nhớ sẵn{clips}"), false);
+        }
+        self.beep(&[(660, 90), (520, 120)]);
+    }
+
     fn finished(&mut self, r: &Report) {
         let name = self.path.rsplit('\\').next().unwrap_or_default();
         self.model.recording = Recording::Idle;
@@ -586,6 +696,12 @@ impl App {
             0 | 1 => format!("Đã lưu {name}"),
             n => format!("Đã lưu {n} phần của {name}"),
         };
+        if !r.clips.is_empty() {
+            note += &format!(" và {} clip", r.clips.len());
+        }
+        if let Some(why) = &r.clip_error {
+            note += &format!(". Có clip không cắt được: {why}");
+        }
         // Dưới 2% thì mắt thường không nhận ra.
         let lost = r.dropped * 50 > r.written;
         if r.disk_full {
@@ -593,7 +709,7 @@ impl App {
         } else if lost {
             note += &format!(", mất {} hình. Hãy giới hạn FPS trong game.", r.dropped);
         }
-        self.note(note, lost || r.disk_full);
+        self.note(note, lost || r.disk_full || r.clip_error.is_some());
         self.beep(&[(660, 90), (880, 120)]);
     }
 
@@ -627,6 +743,14 @@ impl App {
             Action::Cursor(v) => s.cursor = v,
             Action::Beep(v) => s.beep = v,
             Action::Split(v) => s.split = v,
+            Action::Replay => self.toggle_replay(),
+            Action::ClipLength(v) => s.clip = v,
+            Action::Auto(v) => {
+                s.auto = v;
+                // Game đang mở sẵn thì đợi lần mở sau, không tự bật ngay giữa lúc chỉnh.
+                self.game.playing = apps::playing();
+                self.save();
+            }
             Action::Run(c) => self.command(c),
             Action::EditKey(c) => self.edit_key(c),
             Action::ResetKeys => {
@@ -684,9 +808,24 @@ fn post(tx: &Sender<Work>, hwnd: isize, work: Work) {
 
 fn make_job(s: &Settings, native: (u32, u32), path: String) -> Job {
     Job {
+        folder: s.folder.clone(), replay: false, clip: s.clip as u64,
         path, screen: s.screen, mic: s.mic, cursor: s.cursor, split: s.split as u64 * 60, native, trace: false,
         options: encoder::Options { size: output_size(native, s.half), fps: s.fps, bitrate: s.bitrate, hevc: s.hevc },
     }
+}
+
+/// Xóa file tạm của lần nhớ sẵn trước, kể cả khi lần đó bị tắt ngang. Chỉ đụng tới file do app đặt tên.
+fn clear_replay(folder: &str) -> std::io::Result<()> {
+    let temp = format!(r"{}\{REPLAY_FOLDER}", folder.trim_end_matches('\\'));
+    let Ok(files) = std::fs::read_dir(&temp) else { return Ok(()) };
+    for f in files.flatten() {
+        let name = f.file_name().to_string_lossy().into_owned();
+        if name.starts_with("doan") && name.ends_with(".mp4") {
+            std::fs::remove_file(f.path())?;
+        }
+    }
+    _ = std::fs::remove_dir(&temp);
+    Ok(())
 }
 
 fn finish_prepare(p: Prepare) -> Work {
@@ -728,7 +867,7 @@ fn pick_folder(hwnd: HWND) -> Option<String> {
 
 unsafe fn tray_menu(hwnd: HWND) {
     let Ok(menu) = CreatePopupMenu() else { return };
-    let (idle, key) = with(|a| (a.model.recording == Recording::Idle, a.model.settings.keys.name(Command::Record))).unwrap_or_default();
+    let (idle, key) = with(|a| (a.model.recording == Recording::Idle || a.model.replay, a.model.settings.keys.name(Command::Record))).unwrap_or_default();
     let label = HSTRING::from(format!("{}\t{key}", if idle { "Bắt đầu quay" } else { "Dừng và lưu" }));
     _ = AppendMenuW(menu, MF_STRING, MENU_SHOW, w!("Mở cửa sổ"));
     _ = AppendMenuW(menu, MF_STRING, MENU_RECORD, &label);
@@ -839,6 +978,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                         apps::trim_pid(std::process::id());
                     }
                 }
+                a.watch_game();
                 if a.visible() {
                     a.refresh_meters();
                 }
@@ -897,9 +1037,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                     return After::Close;
                 }
                 a.exit_after = true;
-                if a.model.recording != Recording::Finishing {
-                    a.toggle_recording();
-                }
+                a.stop();
                 After::Nothing
             })
             .unwrap_or(After::Nothing),

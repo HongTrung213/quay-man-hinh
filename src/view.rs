@@ -1,8 +1,8 @@
 //! Vẽ giao diện vào một vùng nhớ ảnh, không phụ thuộc Windows. Mỗi lần vẽ trả về các vùng bấm được.
 
 use crate::catalog::{Advice, AppGroup};
-use crate::hotkeys::Command;
-use crate::settings::{output_size, Settings, BITRATES, FPS, PRESETS, SPLITS};
+use crate::hotkeys::{Command, COUNT};
+use crate::settings::{output_size, Auto, Settings, BITRATES, CLIPS, FPS, PRESETS, SPLITS};
 use ab_glyph::{Font, FontArc, GlyphId, PxScale, ScaleFont};
 use tiny_skia::{Color, FillRule, Paint, Path, PathBuilder, Pixmap, Stroke, Transform};
 
@@ -17,13 +17,14 @@ const LIST: Rect = Rect { x: 212.0, y: 112.0, w: 640.0, h: 408.0 };
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Page {
     Record,
+    Clips,
     Clean,
     Keys,
     Settings,
 }
 
-const PAGES: [(Page, &str); 4] =
-    [(Page::Record, "Quay"), (Page::Clean, "Dọn RAM"), (Page::Keys, "Phím tắt"), (Page::Settings, "Cài đặt")];
+const PAGES: [(Page, &str); 5] =
+    [(Page::Record, "Quay"), (Page::Clips, "Khoảnh khắc"), (Page::Clean, "Dọn RAM"), (Page::Keys, "Phím tắt"), (Page::Settings, "Cài đặt")];
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Action {
@@ -41,6 +42,10 @@ pub enum Action {
     Cursor(bool),
     Beep(bool),
     Split(u32),
+    /// Bật, tắt nhớ sẵn.
+    Replay,
+    ClipLength(u32),
+    Auto(Auto),
     NextScreen,
     ChangeFolder,
     OpenFolder,
@@ -79,7 +84,9 @@ pub struct Model {
     pub editing: Option<Command>,
     pub key_note: String,
     /// Phím không đăng ký được vì app khác đang giữ.
-    pub key_taken: [bool; 5],
+    pub key_taken: [bool; COUNT],
+    /// Lần chạy hiện tại là nhớ sẵn chứ không phải quay.
+    pub replay: bool,
     pub muted: bool,
     pub apps: Vec<AppGroup>,
     pub settings: Settings,
@@ -354,6 +361,7 @@ pub fn render(m: &Model, fonts: &Fonts, scale: f32) -> (Pixmap, Vec<(Rect, Actio
     navigation(&mut c, m);
     match m.page {
         Page::Record => record_page(&mut c, m),
+        Page::Clips => clips_page(&mut c, m),
         Page::Clean => clean_page(&mut c, m),
         Page::Keys => keys_page(&mut c, m),
         Page::Settings => settings_page(&mut c, m),
@@ -386,16 +394,22 @@ fn navigation(c: &mut Canvas, m: &Model) {
         c.hits.push((r, Action::Go(page)));
     }
     if m.active() {
-        let (t, tone) = match m.recording {
-            Recording::Paused(t) => (t, AMBER),
-            Recording::Running(t) => (t, RED),
-            _ => (0, RED),
+        let (label, tone) = match m.recording {
+            _ if m.replay => ("Đang nhớ sẵn".to_string(), GREEN),
+            Recording::Paused(t) => (time(t), AMBER),
+            Recording::Running(t) => (time(t), RED),
+            _ => (time(0), RED),
         };
-        c.fill(Rect { x: 20.0, y: 271.0, w: 10.0, h: 10.0 }, 5.0, tone);
-        c.text(38.0, 276.0, &time(t), bold(13.0, TEXT));
+        c.fill(Rect { x: 20.0, y: 315.0, w: 10.0, h: 10.0 }, 5.0, tone);
+        c.text(38.0, 320.0, &label, bold(13.0, TEXT));
     }
     c.meter(506.0, "RAM", m.ram);
     c.meter(552.0, "VRAM", m.vram);
+}
+
+/// 30 giây, 2 phút
+fn length(seconds: u32) -> String {
+    if seconds > 60 { format!("{} phút", seconds / 60) } else { format!("{seconds} giây") }
 }
 
 fn record_page(c: &mut Canvas, m: &Model) {
@@ -408,8 +422,15 @@ fn record_page(c: &mut Canvas, m: &Model) {
     let (title, sub, main, enabled) = match m.recording {
         Recording::Idle => ("Sẵn sàng quay".to_string(), summary, "Bắt đầu quay", true),
         Recording::Opening => ("Đang mở…".into(), summary, "Đang mở…", false),
+        Recording::Running(_) if m.replay => (
+            "Đang nhớ sẵn".into(),
+            format!("Giữ {} gần nhất. {} để lưu thành clip.", length(s.clip), key(Command::Clip)),
+            "Bắt đầu quay",
+            true,
+        ),
         Recording::Running(t) => (time(t), "Đang quay".into(), "Dừng và lưu", true),
         Recording::Paused(t) => (time(t), "Đang tạm dừng, phần này không có trong video".into(), "Dừng và lưu", true),
+        Recording::Finishing if m.replay => ("Đang tắt nhớ sẵn…".into(), String::new(), "Đang tắt…", false),
         Recording::Finishing => ("Đang lưu file…".into(), String::new(), "Đang lưu…", false),
     };
     c.text(left, 50.0, &title, bold(24.0, TEXT));
@@ -426,13 +447,14 @@ fn record_page(c: &mut Canvas, m: &Model) {
     }
     let paused = matches!(m.recording, Recording::Paused(_));
     let buttons = [
-        (Command::Pause, if paused { "Quay tiếp" } else { "Tạm dừng" }, m.active()),
+        (Command::Pause, if paused { "Quay tiếp" } else { "Tạm dừng" }, m.active() && !m.replay),
         (Command::Shot, "Chụp ảnh", idle || m.active()),
-        (Command::Mark, "Đánh dấu", m.active()),
+        (Command::Mark, "Đánh dấu", m.active() && !m.replay),
+        (Command::Clip, "Lưu clip", m.active()),
         (Command::Mic, if m.muted { "Bật micro" } else { "Tắt micro" }, m.active() && s.mic),
     ];
     for (i, (command, label, on)) in buttons.into_iter().enumerate() {
-        let r = Rect { x: left + i as f32 * 156.0, y: 162.0, w: 148.0, h: 48.0 };
+        let r = Rect { x: left + i as f32 * 124.0, y: 162.0, w: 120.0, h: 48.0 };
         c.button(r, "", Action::Run(command), on);
         let tone = if on { TEXT } else { OFF };
         c.text_center(Rect { h: 28.0, ..r }, label, style(13.5, tone));
@@ -474,6 +496,61 @@ fn record_page(c: &mut Canvas, m: &Model) {
     c.text_fit(x, 496.0, &s.folder, 288.0, style(13.5, TEXT));
     c.button(Rect { x, y: 518.0, w: 140.0, h: 32.0 }, "Mở thư mục", Action::OpenFolder, true);
     c.button(Rect { x: x + 148.0, y: 518.0, w: 140.0, h: 32.0 }, "Đổi thư mục", Action::ChangeFolder, idle);
+}
+
+fn clips_page(c: &mut Canvas, m: &Model) {
+    let s = &m.settings;
+    let left = X + 24.0;
+    let idle = m.recording == Recording::Idle;
+    let key = s.keys.name(Command::Clip);
+
+    c.card(16.0, 250.0);
+    c.text(left, 44.0, "Lưu lại đoạn vừa rồi", bold(17.0, TEXT));
+    c.text(left, 72.0, "Bật nhớ sẵn rồi cứ chơi. App chỉ giữ phần gần nhất, không quay cả trận.", style(13.0, DIM));
+    c.text(left, 92.0, &format!("Có pha hay thì bấm {key}, đoạn vừa rồi được lưu thành clip."), style(13.0, DIM));
+    let r = Rect { x: left, y: 114.0, w: 616.0, h: 46.0 };
+    let on = m.replay && !idle;
+    let enabled = idle || (on && m.active());
+    let hot = m.hover == Some(Action::Replay);
+    let (label, back, tone) = match (enabled, on) {
+        (false, true) => ("Đang chuyển…", RAISED, DIM),
+        (false, false) => ("Đang quay video", RAISED, DIM),
+        (true, true) => ("Tắt nhớ sẵn", if hot { HOVER } else { RAISED }, TEXT),
+        (true, false) => ("Bật nhớ sẵn", if hot { 0x5FD39B } else { GREEN }, BG),
+    };
+    c.fill(r, 8.0, back);
+    c.text_center(r, label, bold(15.0, tone));
+    if enabled {
+        c.hits.push((r, Action::Replay));
+    }
+    c.text(left, 194.0, "Độ dài clip", style(14.0, TEXT));
+    c.text(left, 216.0, "Có thể dài hơn tối đa 2 giây", style(12.5, DIM));
+    let lengths: Vec<_> = CLIPS.iter().map(|&v| (length(v), Action::ClipLength(v), s.clip == v)).collect();
+    c.segments(left + 326.0, 188.0, 290.0, &lengths, idle);
+    let tone = if m.note_is_error { AMBER } else { GREEN };
+    c.text_fit(left, 246.0, &m.record_note, 616.0, style(12.5, tone));
+
+    c.card(278.0, 112.0);
+    c.text(left, 304.0, "Tự bật khi vào Delta Force", bold(15.0, TEXT));
+    c.text(left, 328.0, "Thoát game thì tự dừng. App cần đang mở, thu nhỏ xuống khay cũng được.", style(12.5, DIM));
+    c.segments(left, 344.0, 616.0, &[
+        ("Không".into(), Action::Auto(Auto::Off), s.auto == Auto::Off),
+        ("Nhớ sẵn".into(), Action::Auto(Auto::Replay), s.auto == Auto::Replay),
+        ("Quay cả trận".into(), Action::Auto(Auto::Record), s.auto == Auto::Record),
+    ], true);
+
+    c.card(402.0, 182.0);
+    c.text(left, 428.0, "Cần biết", bold(15.0, TEXT));
+    let size = s.bitrate as f32 / 8.0 * s.clip as f32;
+    let notes = [
+        format!("Mỗi clip khoảng {size:.0} MB, lưu cùng thư mục với video."),
+        format!("Khi đang quay video, {key} cũng cắt được clip. Clip có sau khi bạn dừng quay."),
+        "Nhớ sẵn ghi tạm lên ổ đĩa thay vì giữ trong RAM. Phần tạm thường dưới 3 GB và tự xóa.".to_string(),
+        "Bấm nút quay khi đang nhớ sẵn thì app chuyển sang quay video.".to_string(),
+    ];
+    for (i, t) in notes.iter().enumerate() {
+        c.text_fit(left, 458.0 + i as f32 * 27.0, t, 616.0, style(13.0, DIM));
+    }
 }
 
 fn clean_page(c: &mut Canvas, m: &Model) {
@@ -554,16 +631,16 @@ fn keys_page(c: &mut Canvas, m: &Model) {
     c.text(left, 42.0, "Phím tắt", bold(15.0, TEXT));
     c.text(left, 66.0, "Bấm vào ô phím rồi nhấn tổ hợp mới. Esc để hủy, Backspace để bỏ trống.", style(12.5, DIM));
     for (i, command) in Command::ALL.into_iter().enumerate() {
-        let y = 92.0 + i as f32 * 72.0;
+        let y = 88.0 + i as f32 * 63.0;
         c.fill(Rect { x: left, y, w: 616.0, h: 1.0 }, 0.0, RAISED);
-        c.text(left, y + 25.0, command.title(), style(14.5, TEXT));
+        c.text(left, y + 21.0, command.title(), style(14.5, TEXT));
         let editing = m.editing == Some(command);
         if m.key_taken[command as usize] && !editing {
-            c.text(left, y + 48.0, "App khác đang giữ phím này, hãy chọn phím khác", style(12.5, AMBER));
+            c.text(left, y + 43.0, "App khác đang giữ phím này, hãy chọn phím khác", style(12.5, AMBER));
         } else {
-            c.text(left, y + 48.0, command.hint(), style(12.5, DIM));
+            c.text(left, y + 43.0, command.hint(), style(12.5, DIM));
         }
-        let r = Rect { x: left + 416.0, y: y + 16.0, w: 200.0, h: 40.0 };
+        let r = Rect { x: left + 416.0, y: y + 12.0, w: 200.0, h: 40.0 };
         let action = Action::EditKey(command);
         if editing {
             c.fill(r, 7.0, GREEN);
@@ -576,14 +653,14 @@ fn keys_page(c: &mut Canvas, m: &Model) {
         }
         c.hits.push((r, action));
     }
-    c.fill(Rect { x: left, y: 452.0, w: 616.0, h: 1.0 }, 0.0, RAISED);
-    c.button(Rect { x: left, y: 470.0, w: 170.0, h: 34.0 }, "Về phím mặc định", Action::ResetKeys, true);
+    c.fill(Rect { x: left, y: 466.0, w: 616.0, h: 1.0 }, 0.0, RAISED);
+    c.button(Rect { x: left, y: 482.0, w: 170.0, h: 34.0 }, "Về phím mặc định", Action::ResetKeys, true);
     let (note, tone) = if m.key_note.is_empty() {
         ("Phím đã đặt ở đây sẽ không còn tác dụng trong game, nên hãy chọn phím mà game không dùng.", DIM)
     } else {
         (m.key_note.as_str(), AMBER)
     };
-    wrap(c, left, 530.0, note, 616.0, style(12.5, tone));
+    wrap(c, left, 538.0, note, 616.0, style(12.5, tone));
 }
 
 fn settings_page(c: &mut Canvas, m: &Model) {
@@ -652,7 +729,7 @@ pub fn sample() -> Model {
         }
     };
     Model {
-        page: Page::Record, editing: None, key_note: String::new(), key_taken: [false; 5], muted: false,
+        page: Page::Record, editing: None, key_note: String::new(), key_taken: [false; COUNT], replay: false, muted: false,
         apps: vec![
             app("msedge", "Microsoft Edge", 651, 11),
             app("docker desktop", "Docker Desktop", 415, 29),
@@ -711,7 +788,7 @@ mod tests {
         let mut want = vec![
             Action::Prepare, Action::Rescan, Action::Reopen, Action::ChangeFolder, Action::OpenFolder, Action::Mic(true),
             Action::Half(true), Action::Split(15), Action::Cursor(false), Action::Beep(false), Action::NextScreen,
-            Action::ResetKeys, Action::Preset(2),
+            Action::ResetKeys, Action::Preset(2), Action::Replay, Action::ClipLength(60), Action::Auto(Auto::Record),
         ];
         want.extend(Command::ALL.map(Action::Run));
         want.extend(Command::ALL.map(Action::EditKey));
@@ -724,10 +801,10 @@ mod tests {
     fn options_are_locked_while_recording() {
         let mut m = sample();
         m.recording = Recording::Running(3);
-        for page in [Page::Record, Page::Settings] {
+        for page in [Page::Record, Page::Clips, Page::Settings] {
             m.page = page;
             let (_, hits) = render(&m, &fonts(), 1.0);
-            assert!(!hits.iter().any(|h| matches!(h.1, Action::Fps(_) | Action::Hevc(_) | Action::ChangeFolder | Action::Preset(_) | Action::Mic(_))));
+            assert!(!hits.iter().any(|h| matches!(h.1, Action::Fps(_) | Action::Hevc(_) | Action::ChangeFolder | Action::Preset(_) | Action::Mic(_) | Action::ClipLength(_) | Action::Replay)));
         }
     }
 
@@ -735,13 +812,21 @@ mod tests {
     fn previews() {
         let Ok(dir) = std::env::var("PREVIEW_DIR") else { return };
         let mut m = sample();
-        let mut save = |m: &Model, n: &str| render(m, &fonts(), 1.0).0.save_png(format!("{dir}/{n}.png")).unwrap();
+        let save = |m: &Model, n: &str| render(m, &fonts(), 1.0).0.save_png(format!("{dir}/{n}.png")).unwrap();
         save(&m, "1-quay");
         m.recording = Recording::Paused(754);
         m.settings.mic = true;
         m.settings.fps = 30;
         m.record_note = "Đã chụp Anh_2026-12-23_19-50-02.png".into();
         save(&m, "2-dang-quay");
+        m.page = Page::Clips;
+        m.replay = true;
+        m.recording = Recording::Running(75);
+        m.record_note = "Đã lưu Clip_2026-12-24_22-50-02.mp4".into();
+        save(&m, "6-khoanh-khac");
+        m.page = Page::Record;
+        save(&m, "7-nho-san");
+        m.replay = false;
         m.page = Page::Clean;
         save(&m, "3-don");
         m.page = Page::Keys;

@@ -11,17 +11,22 @@ pub enum Command {
     Shot,
     Mic,
     Mark,
+    Clip,
 }
 
+pub const COUNT: usize = 6;
+
 impl Command {
-    pub const ALL: [Command; 5] = [Command::Record, Command::Pause, Command::Shot, Command::Mic, Command::Mark];
+    pub const ALL: [Command; COUNT] =
+        [Command::Record, Command::Pause, Command::Shot, Command::Mic, Command::Mark, Command::Clip];
 
     pub fn id(self) -> &'static str {
-        ["record", "pause", "shot", "mic", "mark"][self as usize]
+        ["record", "pause", "shot", "mic", "mark", "clip"][self as usize]
     }
 
     pub fn title(self) -> &'static str {
-        ["Bắt đầu, dừng quay", "Tạm dừng, quay tiếp", "Chụp ảnh màn hình", "Tắt, bật micro", "Đánh dấu khoảnh khắc"][self as usize]
+        ["Bắt đầu, dừng quay", "Tạm dừng, quay tiếp", "Chụp ảnh màn hình", "Tắt, bật micro", "Đánh dấu khoảnh khắc", "Lưu đoạn vừa rồi"]
+            [self as usize]
     }
 
     pub fn hint(self) -> &'static str {
@@ -31,6 +36,7 @@ impl Command {
             "Lưu ảnh PNG cùng thư mục với video",
             "Chỉ có tác dụng khi bật thu micro",
             "Ghi lại thời điểm vào file .txt cạnh video",
+            "Cần đang quay hoặc đang bật nhớ sẵn",
         ][self as usize]
     }
 }
@@ -98,12 +104,12 @@ impl Hotkey {
 
 /// Một phím cho mỗi lệnh, None là không đặt.
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub struct Hotkeys(pub [Option<Hotkey>; 5]);
+pub struct Hotkeys(pub [Option<Hotkey>; COUNT]);
 
 impl Default for Hotkeys {
     fn default() -> Self {
         let ctrl = |key| Some(Hotkey { mods: CTRL, key });
-        Hotkeys([ctrl(0x78), ctrl(0x79), ctrl(0x7A), ctrl(0x77), ctrl(0x76)]) // F9, F10, F11, F8, F7
+        Hotkeys([ctrl(0x78), ctrl(0x79), ctrl(0x7A), ctrl(0x77), ctrl(0x76), ctrl(0x75)]) // F9, F10, F11, F8, F7, F6
     }
 }
 
@@ -142,7 +148,7 @@ mod tests {
     #[test]
     fn defaults_are_valid_and_unique() {
         let d = Hotkeys::default();
-        let mut again = Hotkeys([None; 5]);
+        let mut again = Hotkeys([None; COUNT]);
         for c in Command::ALL {
             again.set(c, d.get(c).unwrap()).unwrap();
         }

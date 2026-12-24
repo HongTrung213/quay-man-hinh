@@ -4,6 +4,8 @@ App Windows quay màn hình khi chơi game, viết bằng Rust, dùng ít RAM v�
 
 ![Trang Quay](anh/quay.png)
 
+![Trang Khoảnh khắc](anh/khoanh-khac.png)
+
 ## Tải về
 
 Tải [tai-ve/QuayManHinh.zip](tai-ve/QuayManHinh.zip), giải nén rồi mở `QuayManHinh.exe`. File chưa có chữ ký số, nên Windows có thể hiện cảnh báo SmartScreen: chọn "More info" rồi "Run anyway".
@@ -14,6 +16,9 @@ Cần Windows 10 (bản 1803 trở lên) hoặc Windows 11, và card NVIDIA có 
 
 - Quay hình và tiếng máy ra MP4 (H.264 hoặc HEVC), 30 hoặc 60 hình mỗi giây, có thể thêm micro.
 - Game chạy 4:3 kéo giãn vẫn ra video đúng tỉ lệ màn hình.
+- Nhớ sẵn: chỉ giữ phần gần nhất, bấm phím là lưu 30 giây, 60 giây hoặc 2 phút vừa rồi thành clip.
+- Cắt clip ngay khi đang quay, không nén lại nên không giảm chất lượng.
+- Tự bật quay hoặc nhớ sẵn khi vào Delta Force, thoát game thì tự dừng.
 - Tạm dừng, chụp ảnh, tắt/bật micro, đánh dấu khoảnh khắc, tự chia file mỗi 15 hoặc 30 phút.
 - Chọn app chạy nền cần tắt trước khi vào game, có gợi ý app nên giữ như Discord, Steam.
 - Tự dừng khi ổ lưu video còn dưới 1 GB.
@@ -25,12 +30,13 @@ Cần Windows 10 (bản 1803 trở lên) hoặc Windows 11, và card NVIDIA có 
 | Ctrl+F11 | Chụp ảnh màn hình |
 | Ctrl+F8 | Tắt, bật micro |
 | Ctrl+F7 | Đánh dấu khoảnh khắc (ghi vào file .txt cạnh video) |
+| Ctrl+F6 | Lưu đoạn vừa rồi thành clip |
 
 Đổi phím ở mục Phím tắt.
 
 ## Tài nguyên khi quay 1080p60
 
-Đo trên desktop, Ryzen 5 3600 và RTX 2060, chưa đo trong game:
+Đo với bản 2.1 trên desktop, Ryzen 5 3600 và RTX 2060, chưa đo trong game:
 
 | | |
 |---|---|
@@ -40,7 +46,7 @@ Cần Windows 10 (bản 1803 trở lên) hoặc Windows 11, và card NVIDIA có 
 
 ## Chưa thử
 
-Quay trong Delta Force, chuyển độ phân giải sang 4:3 khi đang quay, thu micro, và HEVC.
+Các chức năng mới của 2.2 (nhớ sẵn, cắt clip, tự bật theo game) chưa chạy trên máy thật. Ngoài ra chưa thử quay trong Delta Force, chuyển độ phân giải sang 4:3 khi đang quay, thu micro, và HEVC.
 
 ## Cách hoạt động
 
@@ -52,6 +58,7 @@ App lấy hình bằng Desktop Duplication, thu tiếng bằng WASAPI, và nén 
 | `src/hotkeys.rs`, `src/settings.rs` | Phím tắt, cài đặt |
 | `src/catalog.rs` | App nên tắt, nên giữ, và tiến trình không được đụng tới |
 | `src/timeline.rs` | Giữ tiếng khớp hình |
+| `src/replay.rs`, `src/win/clip.rs` | Chọn đoạn và ghép clip |
 | `src/win/recorder.rs` | Vòng lặp quay |
 | `src/win/screen.rs`, `audio.rs`, `encoder.rs` | Lấy hình, thu tiếng, nén |
 | `src/win/apps.rs` | Liệt kê và đóng app chạy nền |
@@ -76,5 +83,5 @@ cargo build --release --target x86_64-pc-windows-gnu
 Quay thử và đo tài nguyên trên máy thật:
 
 ```
-QuayManHinh.exe --test <thư mục> <giây> [full]
+QuayManHinh.exe --test <thư mục> <giây> [full|replay]
 ```
