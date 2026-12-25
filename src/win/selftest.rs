@@ -1,7 +1,8 @@
-//! `QuayManHinh.exe --test [thư mục] [giây] [full|replay]`: quay thử bằng cài đặt hiện tại, đo tài nguyên, ghi
+//! `QuayManHinh.exe --test [thư mục] [giây] [full|replay|pauses]`: quay thử bằng cài đặt hiện tại, đo tài nguyên, ghi
 //! test-report.txt và ảnh giao diện vào thư mục đó. Không đóng app nào.
 //! Có `full` thì thử thêm tạm dừng 3 giây, chụp ảnh, đánh dấu, micro tắt/bật, chia file mỗi 8 giây
 //! và cắt clip 10 giây. Có `replay` thì thử nhớ sẵn và lưu clip ở giây 5, 20, 22.
+//! Có `pauses` thì tạm dừng 5 lần, để xem hình và tiếng có lệch dần không.
 
 use super::recorder::{self, Event, Recorder};
 use super::{apps, load_fonts, load_settings, make_job, system};
@@ -30,13 +31,14 @@ pub fn run(args: &[String]) -> i32 {
     _ = std::fs::create_dir_all(&settings.folder);
     let mut log = String::new();
     let full = args.get(2).is_some_and(|a| a == "full");
+    let pauses = args.get(2).is_some_and(|a| a == "pauses");
     let replay = args.get(2).is_some_and(|a| a == "replay");
-    let ok = test(&mut log, settings.clone(), seconds, full, replay);
+    let ok = test(&mut log, settings.clone(), seconds, full, replay, pauses);
     _ = std::fs::write(format!(r"{}\test-report.txt", settings.folder), log);
     !ok as i32
 }
 
-fn test(log: &mut String, settings: crate::settings::Settings, seconds: u64, full: bool, replay: bool) -> bool {
+fn test(log: &mut String, settings: crate::settings::Settings, seconds: u64, full: bool, replay: bool, pauses: bool) -> bool {
     let gpu = system::gpu();
     let list = apps::scan();
     _ = writeln!(log, "GPU {} {} MB, man hinh {:?}, {} app, game {}", gpu.name, gpu.vram >> 20, gpu.screens, list.len(), apps::game_running());
@@ -83,7 +85,11 @@ fn test(log: &mut String, settings: crate::settings::Settings, seconds: u64, ful
     let mut running: Option<(Instant, f64)> = None;
     let mut peak = (0, 0);
     let mut trimmed = false;
-    let mut steps: Vec<(u64, &str)> = if full { vec![(2, "shot"), (3, "mute"), (4, "mark"), (5, "unmute"), (6, "pause"), (9, "resume"), (13, "mark"), (15, "clip")] } else if replay { vec![(5, "clip"), (20, "clip"), (22, "clip")] } else { vec![] };
+    let mut steps: Vec<(u64, &str)> = if full { vec![(2, "shot"), (3, "mute"), (4, "mark"), (5, "unmute"), (6, "pause"), (9, "resume"), (13, "mark"), (15, "clip")] } else if replay { vec![(5, "clip"), (20, "clip"), (22, "clip")] } else if pauses {
+        (0..5).flat_map(|i| [(3 + i * 4, "pause"), (4 + i * 4, "resume")]).collect()
+    } else {
+        vec![]
+    };
     let opened = Instant::now();
     loop {
         match rx.recv_timeout(Duration::from_millis(500)) {

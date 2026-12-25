@@ -699,7 +699,7 @@ fn settings_page(c: &mut Canvas, m: &Model) {
         .collect();
     row(c, "Tự chia file", "Mất điện thì chỉ hỏng phần đang quay", &splits, idle);
     row(c, "Con trỏ chuột trong video", "Trong trận con trỏ thường tự ẩn", &choice("Hiện", Action::Cursor(true), "Ẩn", Action::Cursor(false), s.cursor), idle);
-    row(c, "Tiếng báo khi bấm phím tắt", "Tiếng này có thể lọt nhẹ vào video", &choice("Bật", Action::Beep(true), "Tắt", Action::Beep(false), s.beep), true);
+    row(c, "Tiếng báo khi bấm phím tắt", "Tiếng này nghe được trong video", &choice("Bật", Action::Beep(true), "Tắt", Action::Beep(false), s.beep), true);
     if m.screens.len() > 1 {
         let name = m.screens.get(s.screen).map_or("", |v| &v.0);
         row(c, "Màn hình cần quay", "Bấm để chuyển sang màn hình khác", &[(name.to_string(), Action::NextScreen, false)], idle);

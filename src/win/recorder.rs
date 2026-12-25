@@ -388,17 +388,25 @@ fn run(job: &Job, control: &Control, notify: &Notify) -> std::result::Result<Rep
     let clip_length = job.clip as i64 * TICKS;
     let mut parts: Vec<Part> = vec![]; // các file đã đóng
     let mut number = 1;
-    let mut wanted = false; // nhớ sẵn: đang chờ đóng file để lưu clip
+    let mut wanted: Option<i64> = None; // nhớ sẵn: cuối clip đang chờ đóng file để lưu
     let mut moments: Vec<i64> = vec![]; // quay thường: các clip sẽ cắt khi dừng
     let split = if job.replay { REPLAY_PART } else { job.split } * fps;
     let mut split_at = split;
     let outcome = loop {
         if control.paused.load(Relaxed) && !control.stop.load(Relaxed) {
+            // Lấy nốt tiếng tới đúng lúc dừng, và bỏ hết tiếng tới đúng lúc quay tiếp. Thiếu một trong
+            // hai thì mỗi lần tạm dừng tiếng lại lệch thêm vài chục mili giây so với hình.
             let since = Instant::now();
+            let now = (since - clock - paused).as_micros() as i64 * RATE / 1_000_000;
+            let muted = control.muted.load(Relaxed);
+            for (i, s) in sources.iter_mut().enumerate() {
+                s.pump(now, muted && i == 2);
+            }
             while control.paused.load(Relaxed) && !control.stop.load(Relaxed) {
                 sources.iter_mut().for_each(Source::discard);
                 std::thread::sleep(Duration::from_millis(20));
             }
+            sources.iter_mut().for_each(Source::discard);
             paused += since.elapsed();
         }
         let due = Duration::from_nanos(next * 1_000_000_000 / fps);
@@ -410,11 +418,13 @@ fn run(job: &Job, control: &Control, notify: &Notify) -> std::result::Result<Rep
             next = current + 1;
 
             if control.clip.swap(false, Relaxed) {
+                // Dừng ngay trước lúc bấm, để tiếng báo của app không lọt vào cuối clip.
+                let end = ticks(current.saturating_sub(fps / 20));
                 if job.replay {
-                    wanted = true;
+                    wanted = Some(end);
                     split_at = split_at.min(current); // đóng file ngay để đọc được
                 } else {
-                    moments.push(ticks(current));
+                    moments.push(end);
                     add_mark(&part_path(&job.path, number), (current - base) / fps);
                 }
             }
@@ -432,14 +442,14 @@ fn run(job: &Job, control: &Control, notify: &Notify) -> std::result::Result<Rep
                         parts.push(Part { path: part_path(&job.path, number), start: ticks(base), end: ticks(current) });
                         number += 1;
                         base = current;
-                        if std::mem::take(&mut wanted) {
-                            worker.send(Task::Clip(pieces(&parts, ticks(current), clip_length), ClipName::Now(job.folder.clone())));
+                        if let Some(end) = wanted.take() {
+                            worker.send(Task::Clip(pieces(&parts, end, clip_length), ClipName::Now(job.folder.clone())));
                         }
                         if job.replay {
-                            let keep = clip_length + KEYFRAME_SECONDS as i64 * TICKS;
+                            let keep = clip_length + 2 * KEYFRAME_SECONDS as i64 * TICKS;
                             expired(&mut parts, ticks(current), keep).into_iter().for_each(|p| worker.send(Task::Delete(p.path)));
                         }
-                    } else if std::mem::take(&mut wanted) {
+                    } else if wanted.take().is_some() {
                         notify(Event::Clip(Err("Không mở được file mới.".into())));
                     }
                 }
@@ -495,8 +505,8 @@ fn run(job: &Job, control: &Control, notify: &Notify) -> std::result::Result<Rep
     worker.send(Task::Finish(Handoff(encoder)));
     parts.push(Part { path: part_path(&job.path, number), start: ticks(base), end: ticks(next) });
     if job.replay {
-        if wanted {
-            worker.send(Task::Clip(pieces(&parts, ticks(next), clip_length), ClipName::Now(job.folder.clone())));
+        if let Some(end) = wanted {
+            worker.send(Task::Clip(pieces(&parts, end, clip_length), ClipName::Now(job.folder.clone())));
         }
         parts.iter().for_each(|p| worker.send(Task::Delete(p.path.clone())));
     } else {

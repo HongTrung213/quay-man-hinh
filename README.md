@@ -36,17 +36,17 @@ Cần Windows 10 (bản 1803 trở lên) hoặc Windows 11, và card NVIDIA có 
 
 ## Tài nguyên khi quay 1080p60
 
-Đo với bản 2.1 trên desktop, Ryzen 5 3600 và RTX 2060, chưa đo trong game:
+Đo trên desktop, Ryzen 5 3600 và RTX 2060, chưa đo trong game:
 
 | | |
 |---|---|
-| RAM (cột Memory của Task Manager) | 8–9 MB khi ổn định, cao hơn trong vài giây đầu |
+| RAM (cột Memory của Task Manager) | khoảng 7–11 MB khi ổn định, tối đa 62 MB khi thử chia file và lưu clip |
 | Bộ nhớ cấp phát (commit) | khoảng 130 MB, phần lớn do driver NVIDIA |
 | VRAM | khoảng 53 MB |
 
 ## Chưa thử
 
-Các chức năng mới của 2.2 (nhớ sẵn, cắt clip, tự bật theo game) chưa chạy trên máy thật. Ngoài ra chưa thử quay trong Delta Force, chuyển độ phân giải sang 4:3 khi đang quay, thu micro, và HEVC.
+Tự bật khi vào Delta Force, clip 60 giây và 2 phút, quay trong Delta Force, chuyển độ phân giải sang 4:3 khi đang quay, thu micro, và HEVC.
 
 ## Cách hoạt động
 
@@ -83,5 +83,5 @@ cargo build --release --target x86_64-pc-windows-gnu
 Quay thử và đo tài nguyên trên máy thật:
 
 ```
-QuayManHinh.exe --test <thư mục> <giây> [full|replay]
+QuayManHinh.exe --test <thư mục> <giây> [full|replay|pauses]
 ```
