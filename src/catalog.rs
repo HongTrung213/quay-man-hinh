@@ -70,6 +70,15 @@ pub fn classify(process: &str) -> (Advice, &'static str) {
     }
 }
 
+/// Trình mở Delta Force có nhiều tên tiến trình khác nhau, nên xét thêm tên hiển thị.
+pub fn classify_named(process: &str, name: &str) -> (Advice, &'static str) {
+    let name = name.to_lowercase();
+    if name.contains("delta force") || name.contains("garena") {
+        return (Advice::Keep, "Trình mở game");
+    }
+    classify(process)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -96,6 +105,8 @@ mod tests {
     fn keeps_discord_closes_browsers() {
         assert_eq!(classify("discord").0, Advice::Keep);
         assert_eq!(classify("msedge").0, Advice::Close);
+        assert_eq!(classify_named("df_app", "Delta Force").0, Advice::Keep);
+        assert_eq!(classify_named("msedge", "Microsoft Edge").0, Advice::Close);
         assert_eq!(classify("something").0, Advice::Neutral);
     }
 }

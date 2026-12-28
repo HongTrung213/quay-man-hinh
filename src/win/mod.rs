@@ -717,6 +717,7 @@ impl App {
         if !matches!(action, Action::EditKey(_)) {
             self.stop_editing();
         }
+        let before = self.model.settings.clone();
         let s = &mut self.model.settings;
         match action {
             Action::ToggleApp(i) => {
@@ -740,8 +741,8 @@ impl App {
             }
             Action::Go(page) => self.model.page = page,
             Action::Preset(i) => s.use_preset(i),
-            Action::Cursor(v) => s.cursor = v,
-            Action::Beep(v) => s.beep = v,
+            Action::ToggleCursor => s.cursor = !s.cursor,
+            Action::ToggleBeep => s.beep = !s.beep,
             Action::Split(v) => s.split = v,
             Action::Replay => self.toggle_replay(),
             Action::ClipLength(v) => s.clip = v,
@@ -757,8 +758,11 @@ impl App {
                 s.keys = Hotkeys::default();
                 self.model.key_note.clear();
                 self.bind_keys();
-                self.save();
             }
+        }
+        // Ghi ngay, để app có bị tắt ngang cũng không mất lựa chọn.
+        if self.model.settings != before {
+            self.save();
         }
         self.redraw();
         After::Nothing
@@ -950,7 +954,35 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
             });
             After::Nothing
         }
-        WM_LBUTTONDOWN => with(|a| a.at(l).map_or(After::Nothing, |action| a.act(action))).unwrap_or(After::Nothing),
+        // Làm khi nhả chuột trên đúng nút đã nhấn; kéo ra ngoài rồi nhả là đổi ý.
+        WM_LBUTTONDOWN => {
+            with(|a| {
+                a.model.pressed = a.at(l);
+                a.model.hover = a.model.pressed;
+                a.model.focus = None;
+                a.redraw();
+                if a.model.pressed.is_some() {
+                    SetCapture(hwnd);
+                }
+            });
+            After::Nothing
+        }
+        WM_LBUTTONUP => {
+            let action = with(|a| {
+                let action = a.model.pressed.take().filter(|p| a.at(l) == Some(*p));
+                a.redraw();
+                action
+            });
+            _ = ReleaseCapture();
+            action.flatten().and_then(|action| with(|a| a.act(action))).unwrap_or(After::Nothing)
+        }
+        WM_CAPTURECHANGED => {
+            with(|a| {
+                a.model.pressed = None;
+                a.redraw();
+            });
+            After::Nothing
+        }
         WM_HOTKEY => {
             if let Some(&c) = Command::ALL.get((w.0 as usize).wrapping_sub(1)) {
                 with(|a| a.command(c));
@@ -959,10 +991,35 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
         }
         // Print Screen chỉ báo lúc nhả phím.
         WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP if with(|a| a.model.editing.is_some()).unwrap_or(false) => {
-            if msg != WM_KEYUP || w.0 == 0x2C {
+            // Bit 30: phím giữ từ trước, như Enter vừa dùng để bấm vào ô này.
+            let repeat = l.0 >> 30 & 1 == 1;
+            let fresh = if msg == WM_KEYUP { w.0 == 0x2C } else { !repeat };
+            if fresh {
                 with(|a| a.key_pressed(w.0 as u8));
             }
             return LRESULT(0);
+        }
+        WM_KEYDOWN => {
+            let key = VIRTUAL_KEY(w.0 as u16);
+            let back = key == VK_TAB && GetKeyState(VK_SHIFT.0 as i32) < 0;
+            match key {
+                VK_TAB | VK_DOWN | VK_RIGHT | VK_UP | VK_LEFT => {
+                    with(|a| {
+                        let hits = std::mem::take(&mut a.hits);
+                        a.model.move_focus(&hits, !back && key != VK_UP && key != VK_LEFT);
+                        a.hits = hits;
+                        a.redraw();
+                    });
+                    After::Nothing
+                }
+                // Bit 30: phím đang giữ, không tính là lần nhấn mới.
+                VK_RETURN | VK_SPACE if l.0 >> 30 & 1 == 0 => with(|a| {
+                    let action = a.model.focus.filter(|f| a.hits.iter().any(|h| h.1 == *f));
+                    action.map_or(After::Nothing, |action| a.act(action))
+                })
+                .unwrap_or(After::Nothing),
+                _ => After::Nothing,
+            }
         }
         WM_KILLFOCUS => {
             with(|a| a.stop_editing());

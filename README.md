@@ -32,7 +32,7 @@ Cần Windows 10 (bản 1803 trở lên) hoặc Windows 11, và card NVIDIA có 
 | Ctrl+F7 | Đánh dấu khoảnh khắc (ghi vào file .txt cạnh video) |
 | Ctrl+F6 | Lưu đoạn vừa rồi thành clip |
 
-Đổi phím ở mục Phím tắt.
+Đổi phím ở mục Phím tắt. Trong app cũng dùng được bàn phím: Tab hoặc mũi tên để chuyển nút, Enter để bấm.
 
 ## Tài nguyên khi quay 1080p60
 

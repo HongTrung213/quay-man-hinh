@@ -2,7 +2,7 @@
 //! Game và anti-cheat bị loại theo tên trước khi mở bất kỳ handle nào.
 
 use super::system::vram_by_process;
-use crate::catalog::{classify, is_game, is_game_or_anticheat, Advice, AppGroup};
+use crate::catalog::{classify_named, is_game, is_game_or_anticheat, Advice, AppGroup};
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 use windows::core::{HSTRING, PWSTR};
@@ -119,9 +119,10 @@ pub fn scan() -> Vec<AppGroup> {
             continue;
         }
         let g = groups.entry(process.clone()).or_insert_with(|| {
-            let (advice, reason) = classify(&process);
+            let name = description(&path).unwrap_or_else(|| process.clone());
+            let (advice, reason) = classify_named(&process, &name);
             AppGroup {
-                name: description(&path).unwrap_or_else(|| process.clone()),
+                name,
                 process, path, pids: vec![], ram: 0, vram: 0, advice, reason, close: advice == Advice::Close,
             }
         });
